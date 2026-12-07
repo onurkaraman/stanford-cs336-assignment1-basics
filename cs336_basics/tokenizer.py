@@ -1,8 +1,12 @@
 import logging
+import math
+import multiprocessing
+import os
 import regex as re
 from cs336_basics.constants import END_OF_TEXT_BYTES
 
 PRETOKEN_PATTERN = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+CHUNK_SIZE_BYTES = 64 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +23,54 @@ def _replace_all(needle, haystack, r):
       result.append(haystack[i])
       i += 1
   return tuple(result)
+
+def _find_chunk_boundaries(input_path: str | os.PathLike, split_special_token: bytes) -> list[int]:
+  with open(input_path, 'rb') as file:
+    file.seek(0, os.SEEK_END)
+    file_size = file.tell()
+    file.seek(0)
+    desired_num_chunks = math.ceil(file_size / CHUNK_SIZE_BYTES)
+    desired_num_chunks = desired_num_chunks if desired_num_chunks > 0 else 1
+    # Initial guesses for chunk boundary locations, uniformly spaced
+    # Chunks start on previous index, don't include last index
+    chunk_boundaries = [i * CHUNK_SIZE_BYTES for i in range(desired_num_chunks + 1)]
+    chunk_boundaries[-1] = file_size
+    read_size = 4096  # Read ahead by 4k bytes at a time
+
+    for bi in range(1, len(chunk_boundaries) - 1):
+      initial_position = chunk_boundaries[bi]
+      file.seek(initial_position)  # Start at boundary guess
+      while True:
+        bytes_read = file.read(read_size)  # Read some bytes
+
+        # If EOF, this boundary should be at the end of the file
+        if bytes_read == b"":
+          chunk_boundaries[bi] = file_size
+          break
+
+        # Find the special token in the bytes that were read
+        found_at = bytes_read.find(split_special_token)
+        if found_at != -1:
+          chunk_boundaries[bi] = initial_position + found_at
+          break
+        initial_position += read_size
+
+    # Make sure all boundaries are unique, but might be fewer than desired_num_chunks
+    return sorted(set(chunk_boundaries))
+
+def _pretokenize(args):
+  input_path, start, end, special_tokens = args
+  with open(input_path, 'rb') as f:
+    f.seek(start)
+    chunk = f.read(end - start).decode("utf-8", errors="ignore")
+  special_token_pattern = '|'.join(map(re.escape, special_tokens))
+  documents = re.split(special_token_pattern, chunk) if len(special_tokens) > 0 else [chunk]
+  pretoken_counts = dict()
+  for document in documents:
+    for match in re.finditer(PRETOKEN_PATTERN, document):
+      pretoken = tuple(match.group().encode('utf-8'))
+      pretoken_counts[pretoken] = pretoken_counts.get(pretoken, 0) + 1
+  return pretoken_counts
 
 def train_bpe(input_path: str, vocab_size: int, special_tokens: list[str]) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
   """
@@ -42,17 +94,19 @@ def train_bpe(input_path: str, vocab_size: int, special_tokens: list[str]) -> tu
     vocab[vocab_index] = i.to_bytes(1)
     vocab_index += 1
 
+  logger.info('finding chunk boundaries')
+  boundaries = _find_chunk_boundaries(input_path, END_OF_TEXT_BYTES)
+  num_processes = min(os.cpu_count(), len(boundaries) - 1)
+
   logger.info('counting the pretokens')
   vocab_size -= len(special_tokens)
-  with open(input_path, 'rb') as f:
-    dataset = f.read().decode("utf-8", errors="ignore")
-  special_token_pattern = '|'.join(map(re.escape, special_tokens))
-  documents = re.split(special_token_pattern, dataset) if len(special_tokens) > 0 else [dataset]
   pretoken_counts = dict()
-  for document in documents:
-    for match in re.finditer(PRETOKEN_PATTERN, document):
-      pretoken = tuple(match.group().encode('utf-8'))
-      pretoken_counts[pretoken] = pretoken_counts.get(pretoken, 0) + 1
+  if num_processes > 0:
+    with multiprocessing.Pool(processes=num_processes) as pool:
+      args = [(input_path, start, end, special_tokens) for start, end in zip(boundaries[:-1], boundaries[1:])]
+      for result in pool.imap_unordered(_pretokenize, args):
+        for pretoken, count in result.items():
+          pretoken_counts[pretoken] = pretoken_counts.get(pretoken, 0) + count
 
   logger.info('merging')
   pairwise_counts = dict()
