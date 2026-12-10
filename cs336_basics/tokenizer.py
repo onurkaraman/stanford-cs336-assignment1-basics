@@ -1,3 +1,5 @@
+from collections.abc import Iterable, Iterator
+import json
 import logging
 import math
 import multiprocessing
@@ -155,3 +157,70 @@ def train_bpe(input_path: str, vocab_size: int, special_tokens: list[str]) -> tu
 
   logger.info('finished training bpe tokenizer')
   return (vocab, merges)
+
+class Tokenizer:
+  def __init__(self, vocab: dict[int, bytes], merges: list[tuple[bytes, bytes]], special_tokens: list[str] | None = None):
+    self.vocab = vocab.copy()
+    special_tokens = [] if not special_tokens else special_tokens
+    max_token_id = max(self.vocab.keys())
+    for special_token in special_tokens:
+      special_token_as_bytes = special_token.encode('utf-8')
+      if special_token_as_bytes not in self.vocab.values():
+        max_token_id += 1
+        self.vocab[max_token_id] = special_token_as_bytes
+    self.reverse_vocab = {v:k for k,v in self.vocab.items()}
+    self.merges = merges
+    self.special_tokens = sorted(special_tokens, key=len, reverse=True)
+    special_token_pattern = '|'.join(map(re.escape, self.special_tokens))
+    self.special_token_pattern = '' if special_token_pattern == '' else f"({special_token_pattern})"
+    self.merge_info = {(self.reverse_vocab[left], self.reverse_vocab[right]): (rank, self.reverse_vocab[left+right]) for rank, (left, right) in
+ enumerate(self.merges)}
+
+  @classmethod
+  def from_files(cls, vocab_filepath: str, merges_filepath: str, special_tokens: list[str] | None = None):
+    with open(vocab_filepath, "r", encoding="utf-8") as vocab_file:
+      hex_vocab = json.load(vocab_file)
+    vocab = {int(token_id): bytes.fromhex(hex_token) for (token_id, hex_token) in hex_vocab.items()}
+    with open(merges_filepath, "r", encoding="utf-8") as merges_file:
+      hex_merges = json.load(merges_file)
+    merges = [(bytes.fromhex(left), bytes.fromhex(right)) for (left, right) in hex_merges]
+    return cls(vocab, merges, special_tokens)
+
+  def _encode_pretoken(self, text: str) -> list[int]:
+    pretoken = [self.reverse_vocab[bytes([b])] for b in text.encode('utf-8')]
+    while len(pretoken) > 1:
+      best_rank = len(self.merges)
+      best_idx = -1
+      best_token_id = None
+      for i in range(len(pretoken) - 1):
+        pair = (pretoken[i], pretoken[i+1])
+        info = self.merge_info.get(pair)
+        if not info:
+          continue
+        rank, merge_token_id = info
+        if rank < best_rank:
+          best_rank = rank
+          best_idx = i
+          best_token_id = merge_token_id
+      if best_idx == -1:
+        break
+      pretoken[best_idx] = best_token_id
+      del pretoken[best_idx+1]
+    return pretoken
+
+  def encode(self, text: str) -> list[int]:
+    result = []
+    special_token_split_chunks = [text] if not self.special_token_pattern else re.split(self.special_token_pattern, text)
+    for special_token_split_chunk in special_token_split_chunks:
+      if special_token_split_chunk in self.special_tokens: result.append(self.reverse_vocab[special_token_split_chunk.encode('utf-8')])
+      else:
+        for match in re.finditer(PRETOKEN_PATTERN, special_token_split_chunk):
+          result.extend(self._encode_pretoken(match.group()))
+    return result
+
+  def encode_iterable(self, iterable: Iterable[str]) -> Iterator[int]:
+    for chunk in iterable:
+      yield from self.encode(chunk)
+
+  def decode(self, ids: list[int]) -> str:
+    return b''.join(self.vocab[id] for id in ids).decode('utf-8', errors='replace')
