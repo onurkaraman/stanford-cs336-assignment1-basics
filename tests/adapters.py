@@ -292,7 +292,17 @@ def run_transformer_block(
         Float[Tensor, "batch sequence_length d_model"] Tensor with the output of
         running the Transformer block on the input features while using RoPE.
     """
-    raise NotImplementedError
+    from cs336_basics.rope import RoPE
+    from cs336_basics.transformer_block import TransformerBlock
+    d_k = d_model // num_heads
+    rope = RoPE(theta, d_k, max_seq_len, device=in_features.device)
+    transformer_block = TransformerBlock(d_model, num_heads, d_ff, rope, device=in_features.device, dtype=in_features.dtype)
+    transformer_block.multi_head_self_attention_with_rope.load_state_dict({'wo.w': weights['attn.output_proj.weight'], 'wq.w': weights['attn.q_proj.weight'], 'wk.w': weights['attn.k_proj.weight'], 'wv.w': weights['attn.v_proj.weight']})
+    transformer_block.attention_prenorm.load_state_dict({'g': weights['ln1.weight']})
+    transformer_block.ffn.load_state_dict({'w1.w': weights['ffn.w1.weight'], 'w2.w': weights['ffn.w2.weight'], 'w3.w': weights['ffn.w3.weight']})
+    transformer_block.ffn_prenorm.load_state_dict({'g': weights['ln2.weight']})
+    token_positions = torch.arange(in_features.shape[-2], device=in_features.device)
+    return transformer_block(in_features, token_positions)
 
 
 def run_transformer_lm(
