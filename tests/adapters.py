@@ -384,7 +384,22 @@ def run_transformer_lm(
         Float[Tensor, "batch_size sequence_length vocab_size"]: Tensor with the predicted unnormalized
         next-word distribution for each token.
     """
-    raise NotImplementedError
+    from cs336_basics.rope import RoPE
+    from cs336_basics.transformer import Transformer
+    d_k = d_model // num_heads
+    device = weights["token_embeddings.weight"].device
+    dtype = weights["token_embeddings.weight"].dtype
+    rope = RoPE(rope_theta, d_k, context_length, device=device)
+    transformer = Transformer(vocab_size, context_length, num_layers, d_model, num_heads, d_ff, rope, device=device, dtype=dtype)
+    transformer.embedding.load_state_dict({'w': weights['token_embeddings.weight']})
+    transformer.ffn_prenorm.load_state_dict({'g': weights['ln_final.weight']})
+    transformer.ffn.load_state_dict({'w': weights['lm_head.weight']})
+    for (i, transformer_block) in enumerate(transformer.transformer_blocks):
+      transformer_block.multi_head_self_attention_with_rope.load_state_dict({'wo.w': weights[f'layers.{i}.attn.output_proj.weight'], 'wq.w': weights[f'layers.{i}.attn.q_proj.weight'], 'wk.w': weights[f'layers.{i}.attn.k_proj.weight'], 'wv.w': weights[f'layers.{i}.attn.v_proj.weight']})
+      transformer_block.attention_prenorm.load_state_dict({'g': weights[f'layers.{i}.ln1.weight']})
+      transformer_block.ffn.load_state_dict({'w1.w': weights[f'layers.{i}.ffn.w1.weight'], 'w2.w': weights[f'layers.{i}.ffn.w2.weight'], 'w3.w': weights[f'layers.{i}.ffn.w3.weight']})
+      transformer_block.ffn_prenorm.load_state_dict({'g': weights[f'layers.{i}.ln2.weight']})
+    return transformer(in_indices)
 
 
 def run_rmsnorm(
